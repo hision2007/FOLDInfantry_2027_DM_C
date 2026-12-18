@@ -91,7 +91,7 @@ static const float kChassisYawDirectionSign = -1.0f;
 // zero_angle 为云台前向与底盘前向对齐时的电机角（rad）；direction 将电机角正向
 // 映射到俯视逆时针正的云台相对底盘航向；1:1 直驱对应 reduction_ratio = 1.0。
 static const float kChassisYawEncoderZeroAngleRad = 0.0f;
-static const float kChassisYawEncoderDirectionSign = -1.0f;
+static const float kChassisYawEncoderDirectionSign = 1.0f;
 static const float kChassisYawEncoderReductionRatio = 1.0f;
 enum { kChassisYawEncoderMaxGapMs = 300U };
 
