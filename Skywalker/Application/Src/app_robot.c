@@ -79,9 +79,10 @@ static const float kChassisMaxVxMps = 5.0f;
 static const float kChassisMaxVyMps = 5.0f;
 static const float kChassisMaxOmegaRadps = 10.0f;
 // 小陀螺偏置由底盘板叠加（0x100 的 wz 不含该偏置）。
-static const float kChassisAutoSpinOmegaRadps = 4.0f;
-// 0x101 v3 carries joint velocity; retain the existing physical limits.
-static const float kChassisYawMaxRadps = 5.0f;
+static const float kChassisAutoSpinOmegaRadps = 6.0f;
+// 0x101 v3 carries joint velocity; joint limit must cover auto-spin hold
+// (6 rad/s) plus operator trim (up to 3 rad/s) so gimbal can keep heading.
+static const float kChassisYawMaxRadps = 9.0f;
 static const float kChassisYawMaxAccelRadps2 = 40.0f;
 
 // yaw 电机方向：实车确认 +1 rad/s 指令的转向；反了就改成 -1.0f。
@@ -466,7 +467,8 @@ static void ChassisControl(const ChassisCommand *cmd) {
   float wz = ChassisClamp(cmd->wz, -1.0f, 1.0f) * kChassisMaxOmegaRadps;
 
   // wz 不含小陀螺偏置，由底盘板叠加后重新限幅。
-  if (cmd->auto_spin) {
+  // 小陀螺下云台靠 C 板 IMU 角速度做反向补偿保向；IMU 不可用时不启动自转。
+  if (cmd->auto_spin && g_chassis_app.imu_ready) {
     wz = ChassisClamp(wz + kChassisAutoSpinOmegaRadps, -kChassisMaxOmegaRadps,
                       kChassisMaxOmegaRadps);
   }
@@ -577,9 +579,12 @@ void ChassisTaskLoop(void) {
     return;
   }
 
-  // Direct joint velocity: no IMU input, private Yaw permission, or handshake.
+  // 普通模式：0x101 是关节角速度；小陀螺模式：0x101 视为操作手期望的云台
+  // 世界系角速度，减去 C 板实测底盘角速度得到关节速度，抵消底盘自转保向；
+  // Yaw 摇杆/鼠标的微调量仍通过 rate 叠加。
   ChassisYawCommand yaw_cmd = {0};
   float rate = ChassisLinkGetYawCommand(&yaw_cmd) ? yaw_cmd.yaw_rate : 0.0f;
+  float chassis_yaw_rate = cmd.auto_spin ? g_chassis_app.yaw_rate : 0.0f;
   uint32_t now = osKernelGetTickCount();
   bool motor_ready = g_chassis_app.yaw_last_rx_tick != 0U &&
       (uint32_t)(now - g_chassis_app.yaw_last_rx_tick) <=
@@ -587,10 +592,14 @@ void ChassisTaskLoop(void) {
       g_chassis_app.yaw.state.error_code == 1U &&
       !g_chassis_app.yaw_fault_latched;
   // Keep the existing physical bounds; an explicit zero stops immediately.
-  g_chassis_app.yaw.state.given_omega = rate == 0.0f ? 0.0f : YawJointVelocity(
-      g_chassis_app.yaw.state.given_omega, rate, 0.0f,
-      kChassisYawDirectionSign, kChassisYawMaxRadps, kChassisYawMaxAccelRadps2,
-      (float)kChassisControlPeriodMs * 0.001f, motor_ready);
+  if (rate == 0.0f && chassis_yaw_rate == 0.0f) {
+    g_chassis_app.yaw.state.given_omega = 0.0f;
+  } else {
+    g_chassis_app.yaw.state.given_omega = YawJointVelocity(
+        g_chassis_app.yaw.state.given_omega, rate, chassis_yaw_rate,
+        kChassisYawDirectionSign, kChassisYawMaxRadps, kChassisYawMaxAccelRadps2,
+        (float)kChassisControlPeriodMs * 0.001f, motor_ready);
+  }
   ChassisControl(&cmd);
 }
 
