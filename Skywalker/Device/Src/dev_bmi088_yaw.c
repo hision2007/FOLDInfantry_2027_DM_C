@@ -4,9 +4,13 @@
 #include <stddef.h>
 #include <string.h>
 
-// Same numerical motion limits as the previous blocking startup check.
-// Do not silently loosen these or discard spikes without measured evidence.
-static const float kGyroRangeMax = 0.05f;
+// Measured static BMI088 noise on the boards is ~0.01 rad/s std (range
+// ~0.05 rad/s over the 400 ms window), so the old 0.05 rad/s range limit
+// rejected normal stationary samples for minutes. Keep a wider range guard
+// for single spikes/transients plus a stddev guard for oscillatory motion;
+// steady rotation above 0.1 rad/s is still rejected by the mean limit.
+static const float kGyroRangeMax = 0.15f;
+static const float kGyroStdDevMax = 0.025f;
 static const float kGyroMeanMax = 0.1f;
 static const float kTwoPi = 6.28318530717958647692f;
 
@@ -132,7 +136,11 @@ void Bmi088YawUpdate(Bmi088YawObject *yaw, Bmi088Object *sensor, uint32_t now) {
   uint32_t reason = 0U;
   uint8_t axes = 0U;
   for (uint8_t i = 0; i < 3U; i++) {
-    if (yaw->maximum[i] - yaw->minimum[i] > kGyroRangeMax) {
+    float range = yaw->maximum[i] - yaw->minimum[i];
+    float variance = yaw->samples > 1U
+        ? yaw->m2[i] / (float)(yaw->samples - 1U) : 0.0f;
+    float stddev = sqrtf(fmaxf(0.0f, variance));
+    if (range > kGyroRangeMax || stddev > kGyroStdDevMax) {
       reason |= kBmi088YawRejectRange;
       axes |= (uint8_t)(1U << i);
     }

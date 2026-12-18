@@ -42,6 +42,7 @@
 #include "bsp_fdcan.h"
 #include "cmsis_os2.h"
 #include "dev_bmi088.h"
+#include "dev_bmi088_yaw.h"
 #include "dev_dji_motor.h"
 #include "dev_dm_motor.h"
 #include "fdcan.h"
@@ -80,7 +81,7 @@ static const float kChassisMaxVyMps = 5.0f;
 static const float kChassisMaxOmegaRadps = 10.0f;
 // 小陀螺偏置由底盘板叠加（0x100 的 wz 不含该偏置）。
 static const float kChassisAutoSpinOmegaRadps = 6.0f;
-// 0x101 v3 carries joint velocity; joint limit must cover auto-spin hold
+// 0x101 v3/v4 carries joint velocity; joint limit must cover auto-spin hold
 // (6 rad/s) plus operator trim (up to 3 rad/s) so gimbal can keep heading.
 static const float kChassisYawMaxRadps = 9.0f;
 static const float kChassisYawMaxAccelRadps2 = 40.0f;
@@ -89,12 +90,18 @@ static const float kChassisYawMaxAccelRadps2 = 40.0f;
 static const float kChassisYawDirectionSign = -1.0f;
 
 // 大 Yaw 编码器（DM4310 ±12.5 rad 多圈展开）：用于云台系 -> 底盘系平移变换。
-// zero_angle 为云台前向与底盘前向对齐时的电机角（rad）；direction 将电机角正向
-// 映射到俯视逆时针正的云台相对底盘航向；1:1 直驱对应 reduction_ratio = 1.0。
-static const float kChassisYawEncoderZeroAngleRad = 0.0f;
+// zero_angle 为编码器零点电机角；上电后第一帧有效反馈自动捕获，使当时的人工
+// 折叠参考位姿对应相对角 kChassisFoldReferenceYawRad。请每次上电前把底盘与
+// 云台人工对齐到折叠参考位姿。2026-12-18 实车平移航向微调：β 两板同步减小
+// 3°（原 2.641479 -> 2.589119 rad），用于修正前推偏右；物理折叠目标由上电
+// 参考位姿锚定，不受该数值影响。direction 将电机角正向映射到相对角；1:1 直驱
+// 对应 reduction_ratio = 1.0。
+static const float kChassisFoldReferenceYawRad = 2.589119f;  // 标定 β_fold (rad)
+static const float kChassisYawEncoderZeroAngleRad = 0.0f;  // 占位，上电自动回零覆盖
 static const float kChassisYawEncoderDirectionSign = 1.0f;
 static const float kChassisYawEncoderReductionRatio = 1.0f;
 enum { kChassisYawEncoderMaxGapMs = 300U };
+static const float kChassisYawEncoderRangeToleranceRad = 1e-3f;
 
 // 临时：首次把达妙控制模式写成速度模式(3)并存储。确认成功后改回 0，
 // 避免每次上电都写一次电机 flash（耐久约 1 万次）。
@@ -112,6 +119,11 @@ static const float kChassisNoRefereeCurrentScale = 0.5f;
 enum { kChassisImuGyroZAxis = 2 };
 static const float kChassisImuYawRateSign = 1.0f;
 static const float kChassisImuHeaterTargetTemperatureC = 40.0f;
+// C 板陀螺比例微调：小陀螺 6 rad/s 实测云台顺时针漂移约 5°/10s~20°/60s
+// （约 0.4°/s = 0.007 rad/s），等效比例误差约 0.007/6 ≈ 1.2e-3。顺时针
+// 漂移对应 C 陀螺读数偏大、超过实际底盘转速导致反补偿过度，因此补偿前乘
+// 0.9940。若后续温漂/新增板卡导致残差变化，只微调此系数即可。
+static const float kChassisImuYawRateScale = 0.9940f;
 
 // 轮速给定斜坡（rad/s²），避免松杆/换向时给定阶跃让轮子冲过零点。
 static const float kChassisWheelRampRadps2 = 600.0f;
@@ -137,6 +149,7 @@ typedef struct {
   DjiMotor wheel[kChassisMotorCount];
   DmMotor yaw;
   YawEncoder yaw_encoder;
+  bool yaw_encoder_zeroed;             // 上电第一帧有效反馈已捕获零点
   volatile uint32_t yaw_last_rx_tick; // written by FDCAN1 ISR
   volatile bool yaw_fault_latched;     // driver fault requires inspection/restart
   uint32_t yaw_reenable_tick;     // 最近一次补发使能的时刻
@@ -151,6 +164,7 @@ typedef struct {
 } ChassisApp;
 
 static ChassisApp g_chassis_app;
+static Bmi088YawObject g_chassis_imu_yaw;
 
 // ============================================================================
 // 小工具
@@ -203,6 +217,25 @@ static void ChassisWheelRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
   }
 }
 
+// 上电自动回零：第一帧有效达妙反馈到来时，把当前人工对齐的折叠参考位姿
+// 标定为相对角 β_fold；只执行一次，不写入 flash。无效/越界帧丢弃不捕获。
+static bool ChassisCaptureYawEncoderZero(float raw_angle, uint8_t error_code) {
+  if (g_chassis_app.yaw_encoder_zeroed) {
+    return false;
+  }
+  if ((error_code != 0U && error_code != 1U) || !isfinite(raw_angle) ||
+      fabsf(raw_angle) >
+          g_chassis_app.yaw.limits.position_max +
+              kChassisYawEncoderRangeToleranceRad) {
+    return false;
+  }
+  g_chassis_app.yaw_encoder.config.zero_angle =
+      raw_angle - kChassisYawEncoderDirectionSign * kChassisFoldReferenceYawRad *
+                      kChassisYawEncoderReductionRatio;
+  g_chassis_app.yaw_encoder_zeroed = true;
+  return true;
+}
+
 // FDCAN1：达妙 yaw 反馈帧 = 主机 ID 0x13（同时接受 CAN ID 3，便于台架回环）。
 static void ChassisYawRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
   if (rx_buffer == NULL ||
@@ -217,9 +250,11 @@ static void ChassisYawRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
     if (g_chassis_app.yaw.state.error_code >= 8U) {
       g_chassis_app.yaw_fault_latched = true;
     }
-    (void)YawEncoderUpdate(&g_chassis_app.yaw_encoder,
-                           g_chassis_app.yaw.state.angle,
-                           g_chassis_app.yaw.state.error_code, now);
+    float raw_angle = g_chassis_app.yaw.state.angle;
+    uint8_t error_code = g_chassis_app.yaw.state.error_code;
+    (void)ChassisCaptureYawEncoderZero(raw_angle, error_code);
+    (void)YawEncoderUpdate(&g_chassis_app.yaw_encoder, raw_angle, error_code,
+                           now);
     g_chassis_app.yaw_last_rx_tick = now;
   }
 }
@@ -346,41 +381,43 @@ static void ChassisYawTransmit(void) {
 // BMI088：仅供底盘平移坐标读取与恒温，不做运动判稳/标定等待
 // ============================================================================
 static void ChassisInitImu(void) {
+  uint32_t now = osKernelGetTickCount();
   g_chassis_app.imu_status = Bmi088Init(&g_bmi088, &hspi2);
   if (g_chassis_app.imu_status == kBmi088NoError) {
     Bmi088HeaterInit(&g_bmi088, &htim3, TIM_CHANNEL_4,
                      &g_chassis_imu_heater_pid,
                      kChassisImuHeaterTargetTemperatureC);
   }
-  g_chassis_app.imu_ready = g_chassis_app.imu_status == kBmi088NoError;
-  g_chassis_app.imu_last_tick = osKernelGetTickCount();
+  g_chassis_app.imu_last_tick = now;
+  g_chassis_app.control_dt = 0.0f;
+  Bmi088YawInit(&g_chassis_imu_yaw, now, kChassisImuGyroZAxis,
+                kChassisImuYawRateSign);
+  if (g_bmi088.is_inited) {
+    g_chassis_app.imu_status = g_chassis_imu_yaw.status;
+  }
+  g_chassis_app.imu_ready = false;
+  g_chassis_app.yaw_angle = 0.0f;
+  g_chassis_app.yaw_rate = 0.0f;
 }
 
 
 // 每 2 ms 调用一次（安全模式下也调用）：
 //   1) 维护 control_dt（轮速斜坡用）；
-//   2) 更新 IMU / 加热，积分航向。不在运行时吞掉真实旋转去学习偏置。
-// 安全模式下也更新航向，保证恢复使能后场坐标旋转仍然连续。
+//   2) 跑共享非阻塞静止窗口陀螺零偏标定；只有静止窗口通过后 imu_ready 才置位，
+//      未 ready 时 yaw_rate 为 0 / yaw_angle 保持，不阻塞直接关节 Yaw 控制。
+// 小陀螺自转和折叠保向都以 imu_ready 为前提，避免带未知零偏做速度补偿。
 static void ChassisImuUpdate(void) {
   uint32_t now = osKernelGetTickCount();
   uint32_t elapsed_ms = now - g_chassis_app.imu_last_tick;
   g_chassis_app.imu_last_tick = now;
   g_chassis_app.control_dt = (float)elapsed_ms * 0.001f;
 
-  // Read only for chassis translation coordinates; no calibration rejection.
-  // None of these IMU fields are prerequisites for manual Yaw movement.
-  g_chassis_app.imu_status = Bmi088Update(&g_bmi088);
-  g_chassis_app.imu_ready = g_chassis_app.imu_status == kBmi088NoError;
-  if (!g_chassis_app.imu_ready) {
-    g_chassis_app.yaw_rate = 0.0f;
-    Bmi088HeaterPause(&g_bmi088);
-    return;
-  }
-  if (g_bmi088.is_heater_enabled) (void)Bmi088HeaterControl(&g_bmi088);
-  g_chassis_app.yaw_rate = kChassisImuYawRateSign *
-      g_bmi088.corrected_gyro[kChassisImuGyroZAxis];
-  g_chassis_app.yaw_angle = remainderf(g_chassis_app.yaw_angle +
-      g_chassis_app.yaw_rate * g_chassis_app.control_dt, 6.28318530718f);
+  Bmi088YawUpdate(&g_chassis_imu_yaw, &g_bmi088, now);
+  g_chassis_app.imu_status = g_chassis_imu_yaw.status;
+  g_chassis_app.imu_ready = g_chassis_imu_yaw.ready;
+  g_chassis_app.yaw_rate =
+      g_chassis_imu_yaw.rate * kChassisImuYawRateScale;
+  g_chassis_app.yaw_angle = g_chassis_imu_yaw.angle;
 }
 
 
@@ -579,12 +616,13 @@ void ChassisTaskLoop(void) {
     return;
   }
 
-  // 普通模式：0x101 是关节角速度；小陀螺模式：0x101 视为操作手期望的云台
-  // 世界系角速度，减去 C 板实测底盘角速度得到关节速度，抵消底盘自转保向；
-  // Yaw 摇杆/鼠标的微调量仍通过 rate 叠加。
+  // 普通模式：0x101 是关节角速度；小陀螺模式或 v4 world_hold 位为真时：
+  // 0x101 视为操作手期望的云台世界系角速度（或 0），减去 C 板实测底盘角速度
+  // 得到关节速度，抵消底盘转动/自转以保持云台世界航向；Yaw 摇杆微调仍叠加。
   ChassisYawCommand yaw_cmd = {0};
   float rate = ChassisLinkGetYawCommand(&yaw_cmd) ? yaw_cmd.yaw_rate : 0.0f;
-  float chassis_yaw_rate = cmd.auto_spin ? g_chassis_app.yaw_rate : 0.0f;
+  float chassis_yaw_rate =
+      (cmd.auto_spin || yaw_cmd.world_hold) ? g_chassis_app.yaw_rate : 0.0f;
   uint32_t now = osKernelGetTickCount();
   bool motor_ready = g_chassis_app.yaw_last_rx_tick != 0U &&
       (uint32_t)(now - g_chassis_app.yaw_last_rx_tick) <=
@@ -636,7 +674,7 @@ void ManagerTaskLoop(void) {
   ChassisYawFeedback yaw_feedback = {0};
   uint32_t primask = __get_PRIMASK();
   __disable_irq();
-  yaw_feedback.angle = g_chassis_app.yaw.state.angle;
+  yaw_feedback.angle = g_chassis_app.yaw_encoder.relative_angle;
   yaw_feedback.omega = g_chassis_app.yaw.state.omega;
   yaw_feedback.error_code = g_chassis_app.yaw.state.error_code;
   yaw_feedback.temperature =

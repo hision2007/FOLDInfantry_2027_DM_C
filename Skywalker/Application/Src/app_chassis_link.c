@@ -215,6 +215,8 @@ static void ChassisLinkRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
 
       g_chassis_yaw_command.yaw_rate =
           (float)ChassisLinkGetInt16(&data[2]) / (float)kChassisLinkYawScale;
+      g_chassis_yaw_command.world_hold =
+          (flags & (uint8_t)kChassisLinkYawFlagWorldHold) != 0U;
       g_chassis_yaw_command.last_seq = seq;
       g_chassis_yaw_command.last_rx_tick = now;
       g_chassis_yaw_command.rx_frame_count++;
@@ -418,7 +420,7 @@ void ChassisLinkSendFeedback(const float wheel_omega[4],
   g_chassis_link_stats.tx_feedback_frame_count += 2U;
 }
 
-void ChassisLinkSendYawCommand(float yaw_rate) {
+void ChassisLinkSendYawCommand(float yaw_rate, bool world_hold) {
   if (!g_chassis_link_initialized) {
     return;
   }
@@ -426,6 +428,9 @@ void ChassisLinkSendYawCommand(float yaw_rate) {
   uint8_t data[8] = {0};
   data[0] = g_chassis_link_yaw_seq++;
   data[1] = (uint8_t)((uint8_t)kChassisLinkVersion << kChassisLinkVersionShift);
+  if (world_hold) {
+    data[1] |= (uint8_t)kChassisLinkYawFlagWorldHold;
+  }
   ChassisLinkPutInt16(
       &data[2],
       ChassisLinkFloatToInt16(ChassisLinkClampYaw(yaw_rate),
@@ -492,6 +497,7 @@ void ChassisLinkUpdate(void) {
       (uint32_t)(now - g_chassis_link_last_yaw_command_tick) >
           (uint32_t)kChassisLinkOfflineTimeoutMs) {
     g_chassis_yaw_command.yaw_rate = 0.0f;
+    g_chassis_yaw_command.world_hold = false;
     g_chassis_link_has_yaw_command = false;
     g_chassis_link_stats.yaw_timeout_count++;
   }

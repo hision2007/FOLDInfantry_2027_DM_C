@@ -43,7 +43,7 @@ enum {
   kChassisLinkFlagGimbalRelative = 0x08U,
   kChassisLinkFlagReservedMask = 0x00U,
   kChassisLinkVersionShift = 4U,
-  kChassisLinkVersion = 3U,
+  kChassisLinkVersion = 4U,
 };
 
 // 状态帧 error_code：bit0 指令超时。
@@ -51,13 +51,15 @@ enum {
   kChassisLinkErrorCommandTimeout = 0x01U,
 };
 
-// 0x101 contains only velocity; the low nibble is reserved, not permission.
+// 0x101 flags：bit0 云台世界保向（底盘转动时 C 用陀螺补偿 yaw 关节）；
+// bit1-3 保留必须为 0；bit4-7 协议版本。
 enum {
-  kChassisLinkYawCommandReservedMask = 0x0FU,
+  kChassisLinkYawFlagWorldHold = 0x01U,
+  kChassisLinkYawCommandReservedMask = 0x0EU,
 };
 
 // 0x112 flags：bit0 底盘板认为 yaw 指令在线；bit1 达妙反馈在线；
-// bit2 底盘板 IMU 读取正常（仅平移坐标）；bit3 yaw 故障锁存；bit4-7 版本 = 3。
+// bit2 底盘板 IMU 读取正常（仅平移坐标）；bit3 yaw 故障锁存；bit4-7 版本 = 4。
 enum {
   kChassisLinkYawFeedbackCommandOnline = 0x01U,
   kChassisLinkYawFeedbackMotorOnline = 0x02U,
@@ -92,21 +94,23 @@ typedef struct {
 } ChassisStatusFeedbackFrame;
 
 // 0x101：云台板 -> 底盘板，8 字节。
-// v3 yaw_rate is direct joint velocity; C applies only its motor direction.
+// v4 yaw_rate is direct joint velocity; bit0 requests chassis-rate compensation
+// on the yaw joint so the gimbal keeps its world heading while wheels turn.
 typedef struct {
   uint8_t seq;             // 帧序号，+1 回绕
-  uint8_t flags;           // bit0-3 reserved=0; bit4-7 version=3
+  uint8_t flags;           // bit0 world_hold; bit1-3 reserved=0; bit4-7 version=4
   int16_t yaw_rate;        // rad/s ×1000
   uint8_t reserved[4];     // 必须 0
 } ChassisYawCommandFrame;
 
 // 0x112：底盘板 -> 云台板，8 字节。
-// angle/omega 是达妙协议反馈值，工程单位由驱动按 J4310 量程换算。
+// v4 angle 是编码器解算后的 yaw 相对角 [-pi, pi]（已含上电自动回零与方向）；
+// omega 仍是达妙协议角速度反馈值。
 typedef struct {
   uint8_t seq;           // 帧序号，+1 回绕
   uint8_t flags;         // kChassisLinkYawFeedback*
   uint8_t error_code;    // 达妙错误码（0-15）
-  int16_t angle;         // rad ×1000
+  int16_t angle;         // 编码器相对角 rad ×1000
   int16_t omega;         // rad/s ×1000
   uint8_t temperature;   // MOS 温度（℃）
 } ChassisYawFeedbackFrame;
@@ -154,7 +158,8 @@ typedef struct {
 
 // 云台板发送 / 底盘板接收的 yaw 指令。
 typedef struct {
-  float yaw_rate;         // v3: joint rad/s, before motor installation sign
+  float yaw_rate;         // v3/v4: joint rad/s, before motor installation sign
+  bool world_hold;        // v4: 云台世界保向，C 用底盘陀螺补偿 yaw 关节
   uint32_t last_rx_tick;  // 最近一次合法 0x101 的时刻
   uint32_t rx_frame_count;
   uint8_t last_seq;
@@ -162,7 +167,7 @@ typedef struct {
 
 // 底盘板发送 / 云台板接收的 yaw 反馈。
 typedef struct {
-  float angle;                 // 达妙反馈角（rad）
+  float angle;                 // v4: 编码器相对角 [-pi, pi]（rad）
   float omega;                 // 达妙反馈角速度（rad/s）
   uint8_t error_code;          // 达妙错误码
   uint8_t temperature;         // MOS 温度（℃）
@@ -209,7 +214,7 @@ void ChassisLinkSendCommand(float vx, float vy, float wz, bool enable,
                             bool gimbal_relative);
 
 // 云台板：发送 0x101 yaw 角速度指令，建议 100 Hz。
-void ChassisLinkSendYawCommand(float yaw_rate);
+void ChassisLinkSendYawCommand(float yaw_rate, bool world_hold);
 
 // 底盘板：发送 0x110 + 0x111 反馈，建议 100 Hz。
 void ChassisLinkSendFeedback(const float wheel_omega[4],
